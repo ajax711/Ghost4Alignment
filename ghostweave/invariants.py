@@ -346,20 +346,23 @@ def is_cheap(e):
 
 
 def houdini(woven, externs, cand_by_label, max_rounds=14, timeout=180, vc_limit=60, log=None, keep=None,
-            deadline=None):
+            deadline=None, entry_checks=False):
     """woven: method dict (see dafny.emit_method) whose body loops carry labels.
     Iteratively drops invariants Dafny reports as failing.  Returns (DafnyResult, final text, rounds)."""
     import time as _t
     cur = {k: list(v) for k, v in cand_by_label.items()}
     res = D.DafnyResult(False, [], 'deadline', timeout=True)
     text = ''
-    for rnd in range(max_rounds):
+    first = 0   # round of the first plain (no entry checks) attempt
+    for rnd in range(max_rounds + 1):
+        if rnd - first >= max_rounds:   # a round lost to the entry-check fallback is not counted
+            break
         if deadline is not None and _t.time() > deadline:
             break
         w = copy.deepcopy(woven)
         for lp in all_loops(w['body']):
             lp.invs = list(cur.get(lp.label, []))
-        text, em = D.emit_method(w, externs)
+        text, em = D.emit_method(w, externs, entry_checks=entry_checks)
         tmo = timeout if deadline is None else max(20, min(timeout, deadline - _t.time() + 20))
         res = D.run_dafny(text, timeout=tmo, vc_limit=vc_limit, keep=keep)
         if log is not None:
@@ -372,7 +375,13 @@ def houdini(woven, externs, cand_by_label, max_rounds=14, timeout=180, vc_limit=
                 lid, k = em.inv_lines[line]
                 bad.setdefault(lid, set()).add(k)
         if not bad:
-            if res.timeout and rnd == 0:
+            if res.timeout and entry_checks:
+                # the per-candidate entry checks double the assertions; if that is too slow, fall
+                # back to plain Houdini
+                entry_checks = False
+                first = rnd + 1
+                continue
+            if res.timeout and rnd == first:
                 # whole-file timeout: try once more with fewer candidates (drop inequalities)
                 cur = {k: [e for e in v if not (isinstance(e, Bin) and e.op in ('<=', '>='))] for k, v in cur.items()}
                 continue

@@ -103,6 +103,7 @@ class Emitter:
         self.lines = []
         self.inv_lines = {}   # line number (1-based) -> (loop id, invariant index)
         self.assert_lines = {}
+        self.entry_checks = False
         self.choice_specs = {}
 
     def emit(self, s, ind):
@@ -121,6 +122,15 @@ class Emitter:
                     self.emit(t, ind + 1)
             self.lines.append(f'{p}}}')
         elif isinstance(s, While):
+            if self.entry_checks:
+                # Houdini aid: check each candidate on entry in its own `if *` branch.  A failed
+                # check there is not assumed afterwards, so every candidate that fails on entry is
+                # reported in one round.  (A loop invariant's own on-entry check is assumed after
+                # it, so a chain of candidates that follow from one false candidate otherwise
+                # costs one Dafny round per link.)
+                for k, inv in enumerate(s.invs):
+                    self.lines.append(f'{p}if * {{ assert {ex(inv)}; }}')
+                    self.inv_lines[len(self.lines)] = (s.lid, k)
             self.lines.append(f'{p}while {ex(s.c)}')
             for k, inv in enumerate(s.invs):
                 self.lines.append(f'{p}  invariant {ex(inv)}')
@@ -148,7 +158,7 @@ class Emitter:
             raise TypeError(s)
 
 
-def emit_method(woven, externs, header_comment=''):
+def emit_method(woven, externs, header_comment='', entry_checks=False):
     """woven: dict with keys
          params: list of (name, ty, ghost)    -- method inputs
          outs: list of (name, ty, ghost)      -- method outputs (assigned at the end)
@@ -157,6 +167,7 @@ def emit_method(woven, externs, header_comment=''):
          body: list[Stmt]
     Returns (text, emitter)."""
     em = Emitter()
+    em.entry_checks = entry_checks
     em.choice_specs = woven.get('choice_specs', {})
     CALL_ALIAS.clear()
     CALL_ALIAS.update(woven.get('call_alias', {}))

@@ -18,10 +18,21 @@ def parse_header(src):
     out['especs'] = body[ie + 7:(ia if ia > ie else len(body))] if ie >= 0 else ''
     keys = ['pre', 'forall', 'exists', 'post']
     for k in keys:
-        mm = re.search(r'(?<![\w.])' + k + r'\s*:(.*?)(?=(?<![\w.])(' + '|'.join(keys) + r')\s*:|$)', head, re.S)
+        # stop at the next `key:` of any name (some headers carry extra keys such as `pre_sketch:`)
+        mm = re.search(r'(?<![\w.])' + k + r'\s*:(.*?)(?=^\s*\w+\s*:(?![:=])|\Z)', head, re.S | re.M)
         out[k] = mm.group(1).strip() if mm else ''
     for k in ('pre', 'post', 'forall', 'exists'):
         out[k] = ' '.join(out[k].split()).rstrip(';').strip()
+    # the Barthe benchmarks name the two sides by function (`left.x`, `right.x`) instead of
+    # `forall.x` / `exists.x`, and write array equality as `=a=`
+    for k in ('pre', 'post'):
+        for side in ('forall', 'exists'):
+            fn = out.get(side)
+            if fn and fn not in ('forall', 'exists') and out['forall'] != out['exists']:
+                out[k] = re.sub(r'(?<![\w.])' + re.escape(fn) + r'\.(\w+)', side + r'.\1', out[k])
+        out[k] = re.sub(r'(?<![\w.])left\.(\w+)', r'forall.\1', out[k])
+        out[k] = re.sub(r'(?<![\w.])right\.(\w+)', r'exists.\1', out[k])
+        out[k] = out[k].replace('=a=', '==')
     return out
 
 
@@ -33,6 +44,77 @@ def map_names(cond, where):
         cond = re.sub(r'\bforall\.(\w+)', r'l_\1', cond)
         cond = re.sub(r'\bexists\.(\w+)', r'r_\1', cond)
     return cond
+
+
+def z3_repair(pyt, d, int_names, rng):
+    """Return a copy of d that satisfies the precondition pyt (python syntax over in_l_/in_r_
+    names), changing as few of the random int values as z3 lets us, or None.  Rejection sampling
+    alone almost never hits preconditions such as `high == 0`, which left some benchmarks with only
+    a handful of inputs and the invariant miner with hundreds of over-fitted candidates."""
+    import ast
+    import z3
+    try:
+        tree = ast.parse(pyt, mode='eval')
+    except SyntaxError:
+        return None
+    env = {n: z3.Int(n) for n in int_names}
+
+    def conv(e):
+        if isinstance(e, ast.Expression):
+            return conv(e.body)
+        if isinstance(e, ast.BoolOp):
+            xs = [conv(v) for v in e.values]
+            return z3.And(*xs) if isinstance(e.op, ast.And) else z3.Or(*xs)
+        if isinstance(e, ast.UnaryOp):
+            v = conv(e.operand)
+            if isinstance(e.op, ast.Not):
+                return z3.Not(v)
+            if isinstance(e.op, ast.USub):
+                return -v
+            return v
+        if isinstance(e, ast.Compare):
+            out, left = [], conv(e.left)
+            for op, rc in zip(e.ops, e.comparators):
+                right = conv(rc)
+                out.append({ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b,
+                            ast.Lt: lambda a, b: a < b, ast.LtE: lambda a, b: a <= b,
+                            ast.Gt: lambda a, b: a > b, ast.GtE: lambda a, b: a >= b}[type(op)](left, right))
+                left = right
+            return z3.And(*out) if len(out) > 1 else out[0]
+        if isinstance(e, ast.BinOp):
+            a, b = conv(e.left), conv(e.right)
+            return {ast.Add: lambda: a + b, ast.Sub: lambda: a - b, ast.Mult: lambda: a * b}[type(e.op)]()
+        if isinstance(e, ast.Name):
+            if e.id in env:
+                return env[e.id]
+            if e.id in ('True', 'False'):
+                return z3.BoolVal(e.id == 'True')
+            raise KeyError(e.id)
+        if isinstance(e, ast.Constant) and isinstance(e.value, (bool, int)):
+            return z3.BoolVal(e.value) if isinstance(e.value, bool) else z3.IntVal(e.value)
+        raise ValueError(ast.dump(e))
+    try:
+        f = conv(tree)
+    except Exception:
+        return None
+    s = z3.Solver()
+    s.set('timeout', 2000)
+    s.add(f)
+    names = list(int_names)
+    rng.shuffle(names)
+    for n in names:
+        s.push()
+        s.add(env[n] == d[n])
+        if s.check() != z3.sat:
+            s.pop()
+    if s.check() != z3.sat:
+        return None
+    m = s.model()
+    out = dict(d)
+    for n in int_names:
+        v = m.eval(env[n], model_completion=True)
+        out[n] = v.as_long()
+    return out
 
 
 def work(args):
@@ -70,10 +152,14 @@ def work(args):
                     d['in_r_' + b] = d['in_l_' + a]
             if pyt is not None:
                 try:
-                    if not eval(pyt, {}, dict(d)):
-                        continue
+                    good = eval(pyt, {}, dict(d))
                 except Exception:
-                    continue
+                    good = False
+                if not good:
+                    ints = [n for n, v in d.items() if isinstance(v, int) and not isinstance(v, bool)]
+                    d = z3_repair(pyt, d, ints, rng) if ints else None
+                    if d is None:
+                        continue
             inputs.append(d)
             if len(inputs) >= 30:
                 break

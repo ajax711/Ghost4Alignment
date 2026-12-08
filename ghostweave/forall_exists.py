@@ -323,6 +323,7 @@ def run_ae(w, inputs, aspecs, fuel=20000, externs=None, stop_on_fail=True):
         if len(lst) < 300:
             lst.append(dict(env))
     proph = w.get('prophecy', {})
+    int_locals = {n for n, (t, g) in w.get('locals', {}).items() if t == INT}
     for k, inp in enumerate(inputs):
         env = dict(inp)
         if proph:
@@ -331,6 +332,7 @@ def run_ae(w, inputs, aspecs, fuel=20000, externs=None, stop_on_fail=True):
                 env1[nm] = 0
             it = Interp(fuel, externs=externs)
             it.chooser = make_chooser(aspecs, random.Random(k))
+            it.havoc_ints = (random.Random(10007 + k), int_locals)
             try:
                 _run_noassert(it, w['body'], env1)
             except (Diverge, Undefined, RecursionError, OverflowError, ZeroDivisionError, TypeError):
@@ -339,6 +341,7 @@ def run_ae(w, inputs, aspecs, fuel=20000, externs=None, stop_on_fail=True):
                 env[nm] = env1.get(v)
         it = Interp(fuel, externs=externs, probe=probe)
         it.chooser = make_chooser(aspecs, random.Random(k))
+        it.havoc_ints = (random.Random(10007 + k), int_locals)
         try:
             it.run(w['body'], env)
             ok += 1
@@ -407,7 +410,7 @@ def verify_ae(prob: AEProblem, inputs, top_k=4, max_combos=4000, time_budget=300
     for (nproph, negsc, rank, idx, plan, choice, w, cands) in scored[:top_k]:
         if time.time() - t0 > time_budget:
             break
-        res, text, rounds = houdini(w, prob.externs, cands)
+        res, text, rounds = houdini(w, prob.externs, cands, entry_checks=True)
         desc = {k: f'{v[0]}:{v[1]}' for k, v in choice.items()}
         info['tried'].append({'plan': plan.describe(), 'witness': desc, 'ok': res.ok,
                               'errors': [m for _, m in res.errors][:3]})
