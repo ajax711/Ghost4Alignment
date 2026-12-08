@@ -72,6 +72,10 @@ class Interp:
             self.ext.update(externs)
         self.probe = probe  # callback(label, env)
         self.chooser = None  # callback(fn, args, env) for forall-side nondeterministic choices
+        # optional (rng, int_names): give uninitialised int variables a random value instead of 0.
+        # Dafny havocs them, so 0 is only one of the allowed values; always using 0 makes the
+        # invariant miner see spurious relations between unrelated uninitialised variables.
+        self.havoc_ints = None
 
     def ev(self, e, env):
         if isinstance(e, Const):
@@ -177,7 +181,10 @@ class Interp:
         elif isinstance(s, Havoc):
             env.setdefault(s.name, None)
             if env[s.name] is None:
-                env[s.name] = 0
+                if self.havoc_ints is not None and s.name in self.havoc_ints[1]:
+                    env[s.name] = self.havoc_ints[0].randint(-40, 40)
+                else:
+                    env[s.name] = 0
         elif isinstance(s, If):
             self.run(s.th if self.ev(s.c, env) else s.el, env)
         elif isinstance(s, While):
